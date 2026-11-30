@@ -1,0 +1,281 @@
+"""
+Data pipeline for the Canada economic dashboard.
+
+Retrieves every series from primary sources (no API keys needed):
+  * Bank of Canada Valet API       https://www.bankofcanada.ca/valet/
+  * Statistics Canada WDS REST API https://www.statcan.gc.ca/en/developers/wds
+
+Run from the command line (used by the scheduled GitHub Action):
+    python data_pipeline.py            # refresh all series, write data/*.csv + data/meta.json
+    python data_pipeline.py --check    # refresh, then exit 1 if any series failed or is stale
+
+Each series is refreshed independently. If one fails, its previous CSV and its previous
+"last successful refresh" time are kept, and the error is recorded in meta.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+import requests
+
+DATA_DIR = Path(__file__).parent / "data"
+START_DATE = "2000-01-01"
+VALET_URL = "https://www.bankofcanada.ca/valet/observations/{sid}/json"
+STATCAN_URL = "https://www150.statcan.gc.ca/t1/wds/rest/"
+TIMEOUT = 60
+HEADERS = {"User-Agent": "canada-dashboard/1.0 (student project)"}
+
+# --------------------------------------------------------------------------
+# Series catalogue: the single place that defines what the dashboard shows.
+# --------------------------------------------------------------------------
+SERIES = [
+    dict(
+        key="gdp", provider="statcan", id=65201210, product=36100434,
+        label="Real GDP, all industries",
+        units="Chained (2017) dollars, millions, seasonally adjusted",
+        frequency="Monthly", max_age_days=130, optional=False,
+        source="Statistics Canada, Table 36-10-0434-01",
+        url="https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=3610043401",
+    ),
+    dict(
+        key="cpi", provider="statcan", id=41690973, product=18100004,
+        label="Consumer Price Index, all items",
+        units="Index, 2002 = 100, not seasonally adjusted",
+        frequency="Monthly", max_age_days=80, optional=False,
+        source="Statistics Canada, Table 18-10-0004-01",
+        url="https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1810000401",
+    ),
+    dict(
+        key="cpi_trim", provider="valet", id="CPI_TRIM",
+        label="CPI-trim (core inflation), year-over-year",
+        units="Percent, year-over-year change",
+        frequency="Monthly", max_age_days=80, optional=True,
+        source="Bank of Canada Valet API (CPI_TRIM)",
+        url="https://www.bankofcanada.ca/valet/observations/CPI_TRIM/json",
+    ),
+    dict(
+        key="unemp", provider="statcan", id=2062815, product=14100287,
+        label="Unemployment rate (15 years and over)",
+        units="Percent of labour force, seasonally adjusted",
+        frequency="Monthly", max_age_days=75, optional=False,
+        source="Statistics Canada, Labour Force Survey, Table 14-10-0287-01",
+        url="https://www150.statcan.gc.ca/t1/tbl1/en/tv.action?pid=1410028701",
+    ),
+    dict(
+        key="policy", provider="valet", id="V39079",
+        label="Bank of Canada target for the overnight rate",
+        units="Percent per year",
+        frequency="Daily (changes only at announcements)", max_age_days=10, optional=False,
+        source="Bank of Canada Valet API (V39079)",
+        url="https://www.bankofcanada.ca/valet/observations/V39079/json",
+    ),
+    dict(
+        key="y10", provider="valet", id="BD.CDN.10YR.DQ.YLD",
+        label="Government of Canada 10-year benchmark bond yield",
+        units="Percent per year",
+        frequency="Daily (business days)", max_age_days=10, optional=False,
+        source="Bank of Canada Valet API (BD.CDN.10YR.DQ.YLD)",
+        url="https://www.bankofcanada.ca/valet/observations/BD.CDN.10YR.DQ.YLD/json",
+    ),
+    dict(
+        key="fx", provider="valet", id="FXUSDCAD",
+        label="Exchange rate: CAD per 1 USD",
+        units="Canadian dollars per 1 U.S. dollar (rise = CAD weaker)",
+        frequency="Daily (business days)", max_age_days=10, optional=False,
+        source="Bank of Canada Valet API (FXUSDCAD, daily average rate)",
+        url="https://www.bankofcanada.ca/valet/observations/FXUSDCAD/json",
+    ),
+]
+SPEC = {s["key"]: s for s in SERIES}
+
+
+def now_utc() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------
+# Fetchers
+# --------------------------------------------------------------------------
+def fetch_valet(sid: str, start: str = START_DATE) -> tuple[pd.DataFrame, str]:
+    r = requests.get(VALET_URL.format(sid=sid), params={"start_date": start},
+                     headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    js = r.json()
+    rows = []
+    for obs in js.get("observations", []):
+        cell = obs.get(sid)
+        if not cell or cell.get("v") in (None, ""):
+            continue
+        try:
+            rows.append((obs["d"], float(cell["v"])))
+        except (TypeError, ValueError):
+            continue
+    df = pd.DataFrame(rows, columns=["date", "value"])
+    df["date"] = pd.to_datetime(df["date"])
+    title = (js.get("seriesDetail", {}).get(sid, {}) or {}).get("label", sid)
+    return df.sort_values("date").reset_index(drop=True), title
+
+
+def fetch_statcan(vector: int, product_expected: int | None = None,
+                  latest_n: int = 500) -> tuple[pd.DataFrame, str]:
+    # Series metadata first, to verify we are reading the intended table.
+    r = requests.post(STATCAN_URL + "getSeriesInfoFromVector",
+                      json=[{"vectorId": int(vector)}], headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    info = r.json()[0]
+    if info.get("status") != "SUCCESS":
+        raise ValueError(f"StatCan metadata request failed for vector {vector}: {info}")
+    obj = info["object"]
+    if product_expected is not None and int(obj.get("productId", 0)) != int(product_expected):
+        raise ValueError(
+            f"Vector {vector} belongs to table {obj.get('productId')}, expected {product_expected}"
+        )
+    title = f"{obj.get('SeriesTitleEn', '')} | {obj.get('cubeTitleEn', '')}".strip(" |")
+
+    r = requests.post(STATCAN_URL + "getDataFromVectorsAndLatestNPeriods",
+                      json=[{"vectorId": int(vector), "latestN": latest_n}],
+                      headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    res = r.json()[0]
+    if res.get("status") != "SUCCESS":
+        raise ValueError(f"StatCan data request failed for vector {vector}: {res}")
+    rows = []
+    for p in res["object"].get("vectorDataPoint", []):
+        if p.get("value") in (None, ""):
+            continue
+        rows.append((p["refPer"], float(p["value"]), p.get("releaseTime")))
+    df = pd.DataFrame(rows, columns=["date", "value", "release"])
+    df["date"] = pd.to_datetime(df["date"])
+    return df.sort_values("date").reset_index(drop=True), title
+
+
+def fetch_series(spec: dict) -> tuple[pd.DataFrame, str]:
+    if spec["provider"] == "valet":
+        return fetch_valet(spec["id"])
+    return fetch_statcan(spec["id"], spec.get("product"))
+
+
+# --------------------------------------------------------------------------
+# Refresh logic
+# --------------------------------------------------------------------------
+def load_snapshot(data_dir: Path = DATA_DIR) -> tuple[dict, dict]:
+    """Read previously saved CSVs and meta.json."""
+    frames, meta = {}, {"series": {}}
+    mp = Path(data_dir) / "meta.json"
+    if mp.exists():
+        try:
+            meta = json.loads(mp.read_text())
+        except json.JSONDecodeError:
+            pass
+    meta.setdefault("series", {})
+    for s in SERIES:
+        p = Path(data_dir) / f"{s['key']}.csv"
+        if p.exists():
+            frames[s["key"]] = pd.read_csv(p, parse_dates=["date"])
+    return frames, meta
+
+
+def refresh_all(data_dir: Path = DATA_DIR, write: bool = True) -> tuple[dict, dict]:
+    """Fetch every series. Returns (frames, meta). Failed series keep their previous data."""
+    frames, meta = load_snapshot(data_dir)
+    attempt = now_utc()
+    for s in SERIES:
+        k = s["key"]
+        entry = meta["series"].get(k, {})
+        entry["last_attempt_utc"] = attempt
+        try:
+            df, title = fetch_series(s)
+            if df.empty:
+                raise ValueError("source returned no observations")
+            frames[k] = df
+            entry.update(last_success_utc=now_utc(), latest_obs=str(df["date"].iloc[-1].date()),
+                         rows=int(len(df)), title=title, error=None)
+            if write:
+                try:
+                    Path(data_dir).mkdir(parents=True, exist_ok=True)
+                    df.to_csv(Path(data_dir) / f"{k}.csv", index=False)
+                except OSError as e:  # read-only file system: keep in memory only
+                    entry["write_warning"] = str(e)
+        except Exception as e:  # noqa: BLE001 - record any failure, keep old data
+            entry["error"] = f"{type(e).__name__}: {e}"
+        meta["series"][k] = entry
+    meta["generated_utc"] = attempt
+    if write:
+        try:
+            (Path(data_dir) / "meta.json").write_text(json.dumps(meta, indent=2))
+        except OSError:
+            pass
+    return frames, meta
+
+
+def staleness(meta_entry: dict, today: dt.date | None = None) -> int | None:
+    """Days between the latest observation and today (None if unknown)."""
+    today = today or dt.datetime.now(dt.timezone.utc).date()
+    lo = meta_entry.get("latest_obs")
+    return (today - dt.date.fromisoformat(lo)).days if lo else None
+
+
+def problems(meta: dict, today: dt.date | None = None) -> list[str]:
+    """Human-readable list of failed or stale series."""
+    out = []
+    for s in SERIES:
+        e = meta["series"].get(s["key"], {})
+        tag = " [optional]" if s["optional"] else ""
+        if e.get("error"):
+            out.append(f"{s['key']}: refresh failed ({e['error']}){tag}")
+        age = staleness(e, today)
+        if age is None:
+            if not e.get("error"):
+                out.append(f"{s['key']}: no data{tag}")
+        elif age > s["max_age_days"]:
+            out.append(f"{s['key']}: latest observation is {age} days old (limit {s['max_age_days']}){tag}")
+    return out
+
+
+# --------------------------------------------------------------------------
+# Transformations (used by the app and unit-tested)
+# --------------------------------------------------------------------------
+def yoy_pct(df: pd.DataFrame, periods: int = 12) -> pd.DataFrame:
+    """Year-over-year % change of a monthly level series: 100 * (x_t / x_{t-12} - 1)."""
+    d = df[["date", "value"]].copy().sort_values("date").reset_index(drop=True)
+    d["value"] = 100.0 * (d["value"] / d["value"].shift(periods) - 1.0)
+    return d.dropna().reset_index(drop=True)
+
+
+def rebase(df: pd.DataFrame, base_date: str) -> pd.DataFrame:
+    """Rebase a level series so the value in the month of base_date equals 100."""
+    d = df[["date", "value"]].copy()
+    base = d.loc[d["date"].dt.to_period("M") == pd.Period(base_date, "M"), "value"]
+    if base.empty:
+        raise ValueError(f"base date {base_date} not in series")
+    d["value"] = 100.0 * d["value"] / float(base.iloc[0])
+    return d
+
+
+def invert(df: pd.DataFrame) -> pd.DataFrame:
+    """Flip an exchange-rate quote (CAD per USD <-> USD per CAD)."""
+    d = df[["date", "value"]].copy()
+    d["value"] = 1.0 / d["value"]
+    return d
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="exit 1 if any series failed or is stale")
+    args = ap.parse_args()
+    _, m = refresh_all()
+    for s in SERIES:
+        e = m["series"][s["key"]]
+        print(f"{s['key']:9s} latest_obs={e.get('latest_obs')} last_success={e.get('last_success_utc')} "
+              f"error={e.get('error')}")
+    probs = problems(m)
+    for p in probs:
+        print("PROBLEM:", p)
+    hard = [p for p in probs if "[optional]" not in p]
+    sys.exit(1 if (hard if not args.check else probs) else 0)
