@@ -1,0 +1,35 @@
+name: Refresh data
+
+on:
+  schedule:
+    - cron: "30 13 * * 1-5"   # weekdays 13:30 UTC, after Statistics Canada's 8:30 ET releases
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pandas requests
+      - name: Fetch data
+        id: fetch
+        continue-on-error: true
+        run: python data_pipeline.py --check
+      - name: Commit updated snapshot
+        run: |
+          git config user.name "data-refresh-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data
+          if ! git diff --cached --quiet; then
+            git commit -m "Data refresh $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
+      - name: Fail the run if any series failed or is stale
+        if: steps.fetch.outcome == 'failure'
+        run: exit 1
