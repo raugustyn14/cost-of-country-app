@@ -1,5 +1,0 @@
-streamlit>=1.40,<2
-pandas>=2.2,<4
-requests>=2.32,<3
-plotly>=5.24,<7
-tzdata>=2024.1
